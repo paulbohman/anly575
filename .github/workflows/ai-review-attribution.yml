@@ -17,12 +17,17 @@ permissions:
 # The evaluator runs from the trusted base or default branch. It reads PR
 # activity through GitHub's API without checking out or executing PR code.
 jobs:
-  verify:
+  resolve:
     if: ${{ github.event_name != 'issue_comment' || github.event.issue.pull_request }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      commits: ${{ steps.targets.outputs.commits }}
     steps:
-      - name: Check review labels
+      - name: Resolve affected PR commits
+        id: targets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: python
@@ -30,14 +35,74 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import urllib.parse
+
+          with open(os.environ['GITHUB_EVENT_PATH']) as event_file:
+              event = json.load(event_file)
+          repo = '/repos/' + os.environ['GITHUB_REPOSITORY']
+
+          def read(path, paginate=False):
+              args = ['gh', 'api', path]
+              if paginate:
+                  args += ['--paginate', '--slurp']
+              data = json.loads(subprocess.check_output(args))
+              return [item for page in data for item in page] if paginate else data
+
+          name = os.environ['GITHUB_EVENT_NAME']
+          commits = set()
+          if name == 'workflow_run':
+              run = event['workflow_run']
+              source = run.get('head_repository')
+              branch = run.get('head_branch')
+              if source and branch:
+                  query = urllib.parse.urlencode({'head': source['owner']['login'] + ':' + branch})
+                  commits.update(pr['head']['sha'] for pr in read(f'{repo}/pulls?state=open&{query}', True)
+                                 if (pr['head'].get('repo') or {}).get('id') == source['id'])
+              for pull in run.get('pull_requests', []):
+                  commits.add(read(f'{repo}/pulls/{pull["number"]}')['head']['sha'])
+          elif name == 'workflow_dispatch':
+              commits.update(pr['head']['sha'] for pr in read(f'{repo}/pulls?state=open', True))
+          else:
+              number = (event.get('pull_request') or event['issue'])['number']
+              commits.add(read(f'{repo}/pulls/{number}')['head']['sha'])
+              if name == 'pull_request_target' and event.get('before'):
+                  commits.add(event['before'])
+
+          validated = sorted(commit for commit in commits if re.fullmatch('[0-9a-f]{40}', commit))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('commits=' + json.dumps(validated), file=output)
+
+  verify:
+    needs: resolve
+    if: needs.resolve.outputs.commits != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.resolve.outputs.commits) }}
+    concurrency:
+      group: ai-review-attribution-${{ matrix.commit }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check review labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_COMMIT: ${{ matrix.commit }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
           import urllib.request
 
           context = 'AI review attribution'
           repo = '/repos/' + os.environ['GITHUB_REPOSITORY']
           base = os.environ['GITHUB_API_URL']
-          with open(os.environ['GITHUB_EVENT_PATH']) as event_file:
-              event = json.load(event_file)
+          sha = os.environ['REVIEW_COMMIT']
+          if not re.fullmatch('[0-9a-f]{40}', sha):
+              raise RuntimeError('Invalid review commit SHA')
           run_url = (os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
                      + '/actions/runs/' + os.environ['GITHUB_RUN_ID'])
 
@@ -82,6 +147,11 @@ jobs:
               is_review = bool(declaration.match(visible)) or (infer_agent and login in ai_reviewers)
               return is_review and not label.fullmatch(first)
 
+          bot_review_summary = re.compile(
+              r'^#{1,6}[ \t]+(?:review summary|code review|pull request overview)\b',
+              re.IGNORECASE | re.MULTILINE,
+          )
+
           def inspect(pr):
               number = pr['number']
               author = pr['user']['login'].casefold()
@@ -94,55 +164,29 @@ jobs:
                   if check_post(note, author, not note.get('in_reply_to_id')):
                       invalid.append(f'inline comment {note["id"]}')
               for note in pages(f'{repo}/issues/{number}/comments'):
-                  if check_post(note, author):
+                  if check_post(note, author, bool(bot_review_summary.search(note.get('body') or ''))):
                       invalid.append(f'PR comment {note["id"]}')
               if invalid:
                   print(f'PR #{number} needs AI review attribution on ' + ', '.join(invalid), flush=True)
               return bool(invalid)
 
-          event_name = os.environ['GITHUB_EVENT_NAME']
-          if event_name == 'workflow_run':
-              run = event['workflow_run']
-              source = run.get('head_repository')
-              if not source or not run.get('head_branch'):
-                  raise RuntimeError('Cannot identify the source of the review event')
-              head = urllib.parse.urlencode({'head': source['owner']['login'] + ':' + run['head_branch']})
-              matches = [pr for pr in pages(f'{repo}/pulls?state=open&{head}')
-                         if (pr['head'].get('repo') or {}).get('id') == source['id']]
-              targets = {pr['head']['sha'] for pr in matches}
-          elif event_name == 'workflow_dispatch':
-              targets = None
-          else:
-              number = (event.get('pull_request') or event['issue'])['number']
-              pr = request(f'{repo}/pulls/{number}')
-              targets = {pr['head']['sha']}
-
-          if targets == set():
-              raise SystemExit(0)
-
-          # Status contexts are keyed by SHA. Evaluate every open PR sharing
-          # the targeted SHA before writing a status for it.
-          open_prs = {}
-          for pr in pages(f'{repo}/pulls?state=open'):
-              sha = pr['head']['sha']
-              if targets is None or sha in targets:
-                  open_prs.setdefault(sha, []).append(pr)
-
-          failed = False
-          for sha, prs in open_prs.items():
-              payload = {'context': context, 'target_url': run_url}
-              try:
-                  findings = [inspect(pr) for pr in prs]
-                  invalid = any(findings)
-              except Exception:
-                  request(f'{repo}/statuses/{sha}', {
-                      **payload, 'state': 'error', 'description': 'Could not verify AI review attribution',
-                  })
-                  raise
+          # This job is serialized by SHA across all event types. Read the
+          # current PR and review state only after acquiring that slot.
+          payload = {'context': context, 'target_url': run_url}
+          try:
+              prs = [pr for pr in pages(f'{repo}/pulls?state=open') if pr['head']['sha'] == sha]
+              if not prs:
+                  raise SystemExit(0)
+              findings = [inspect(pr) for pr in prs]
+              invalid = any(findings)
+          except Exception:
               request(f'{repo}/statuses/{sha}', {
-                  **payload, 'state': 'failure' if invalid else 'success',
-                  'description': 'Use AI review (Agent, Model)' if invalid else 'AI review attribution checked',
+                  **payload, 'state': 'error', 'description': 'Could not verify AI review attribution',
               })
-              failed = failed or invalid
-          if failed:
+              raise
+          request(f'{repo}/statuses/{sha}', {
+              **payload, 'state': 'failure' if invalid else 'success',
+              'description': 'Use AI review (Agent, Model)' if invalid else 'AI review attribution checked',
+          })
+          if invalid:
               raise SystemExit('An AI review is missing the required first line')
